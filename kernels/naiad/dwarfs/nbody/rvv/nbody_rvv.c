@@ -53,29 +53,36 @@
 
 static acc_t PX[N], PY[N], PZ[N];
 
-/* w(r^2) for every lane (the soft law; the LJ law is in the loop). */
-RV_INLINE rv_acc_v soft_weight(rv_acc_v r2, rv_acc_v onehalf, size_t vl) {
-    rv_acc_v s = __riscv_vfadd(r2, params[0], vl);
-#if NB_RVV_EXACT
-    return __riscv_vfrdiv(__riscv_vfmul(s, __riscv_vfsqrt(s, vl), vl), (rv_acc_s)1, vl);
-#else
-    rv_acc_v h = __riscv_vfmul(s, (rv_acc_s)0.5, vl), y = __riscv_vfrsqrt7(s, vl);
-    for (int it = 0; it < NB_NEWTON; it++) {
-        rv_acc_v t = __riscv_vfmul(y, y, vl);
-        t = __riscv_vfnmsub(t, h, onehalf, vl); /* 1.5 - h y^2 */
-        y = __riscv_vfmul(y, t, vl);
-    }
-    return __riscv_vfmul(__riscv_vfmul(y, y, vl), y, vl);
-#endif
-}
-
 #if RV_AE == 64
 typedef vuint64m2_t rv_idx_v;
+typedef vbool32_t rv_mask_t;
 #define rv_vid __riscv_vid_v_u64m2
 #else
 typedef vuint32m2_t rv_idx_v;
+typedef vbool16_t rv_mask_t;
 #define rv_vid __riscv_vid_v_u32m2
 #endif
+
+/* w(r^2) for every lane (the soft law; the LJ law is in the loop). */
+RV_INLINE rv_acc_v soft_weight(rv_acc_v r2, rv_acc_v onehalf, rv_idx_v vid, long jl, size_t vl) {
+    rv_acc_v s = __riscv_vfadd(r2, params[0], vl);
+    rv_mask_t diag = __riscv_vmseq(vid, (size_t)jl, vl);
+#if NB_RVV_EXACT
+    rv_acc_v w = __riscv_vfrdiv(__riscv_vfmul(s, __riscv_vfsqrt(s, vl), vl), (rv_acc_s)1, vl);
+    return __riscv_vfmerge(w, (rv_acc_s)0, diag, vl);
+#else
+    rv_acc_v h = __riscv_vfmul(s, (rv_acc_s)0.5, vl), y = __riscv_vfrsqrt7(s, vl);
+    rv_mask_t bad = __riscv_vmor(diag, __riscv_vmor(__riscv_vmfeq(s, (rv_acc_s)0, vl),
+                                                      __riscv_vmfeq(s, (rv_acc_s)__builtin_inf(), vl), vl), vl);
+    for (int it = 0; it < NB_NEWTON; it++) {
+        rv_acc_v t = __riscv_vfmul(h, y, vl);
+        t = __riscv_vfnmsub(t, y, onehalf, vl); /* 1.5 - (h * y) * y avoids y^2 overflow on subnormals */
+        y = __riscv_vfmul(y, t, vl);
+    }
+    y = __riscv_vfmerge(y, (rv_acc_s)0, bad, vl);
+    return __riscv_vfmul(__riscv_vfmul(y, y, vl), y, vl);
+#endif
+}
 
 /*
  * The Lennard-Jones weight, -24 eps inv s6 (2 s6 - 1) with inv = 1 / r^2,
@@ -107,9 +114,7 @@ RV_KERNEL int main(void) {
         const rv_acc_v xi = rv_load_acc(PX + i0, vl), yi = rv_load_acc(PY + i0, vl), zi = rv_load_acc(PZ + i0, vl);
         const rv_acc_v onehalf = rv_splat((rv_acc_s)1.5, vl);
         rv_acc_v fx = rv_splat(0, vl), fy = fx, fz = fx;
-#if NB_LJ
         const rv_idx_v vid = rv_vid(vl);
-#endif
         long j = 0;
 #if !NB_LJ && !NB_RVV_EXACT
         /*
@@ -142,15 +147,23 @@ RV_KERNEL int main(void) {
             rb = __riscv_vfadd(rb, params[0], vl);
             rv_acc_v ha = __riscv_vfmul(ra, (rv_acc_s)0.5, vl), hb = __riscv_vfmul(rb, (rv_acc_s)0.5, vl);
             rv_acc_v ya_ = __riscv_vfrsqrt7(ra, vl), yb_ = __riscv_vfrsqrt7(rb, vl);
+            rv_mask_t bada = __riscv_vmor(__riscv_vmseq(vid, (size_t)(j - i0), vl),
+                                          __riscv_vmor(__riscv_vmfeq(ra, (rv_acc_s)0, vl),
+                                                       __riscv_vmfeq(ra, (rv_acc_s)__builtin_inf(), vl), vl), vl);
+            rv_mask_t badb = __riscv_vmor(__riscv_vmseq(vid, (size_t)(j + 1 - i0), vl),
+                                          __riscv_vmor(__riscv_vmfeq(rb, (rv_acc_s)0, vl),
+                                                       __riscv_vmfeq(rb, (rv_acc_s)__builtin_inf(), vl), vl), vl);
             for (int it = 0; it < NB_NEWTON; it++) {
                 RV_PIN(ya_);
                 RV_PIN(yb_);
-                rv_acc_v ta = __riscv_vfmul(ya_, ya_, vl), tb = __riscv_vfmul(yb_, yb_, vl);
-                ta = __riscv_vfnmsub(ta, ha, onehalf, vl);
-                tb = __riscv_vfnmsub(tb, hb, onehalf, vl);
+                rv_acc_v ta = __riscv_vfmul(ha, ya_, vl), tb = __riscv_vfmul(hb, yb_, vl);
+                ta = __riscv_vfnmsub(ta, ya_, onehalf, vl);
+                tb = __riscv_vfnmsub(tb, yb_, onehalf, vl);
                 ya_ = __riscv_vfmul(ya_, ta, vl);
                 yb_ = __riscv_vfmul(yb_, tb, vl);
             }
+            ya_ = __riscv_vfmerge(ya_, (rv_acc_s)0, bada, vl);
+            yb_ = __riscv_vfmerge(yb_, (rv_acc_s)0, badb, vl);
             rv_acc_v wa = __riscv_vfmul(ya_, ya_, vl), wb = __riscv_vfmul(yb_, yb_, vl);
             wa = __riscv_vfmul(wa, ya_, vl);
             wb = __riscv_vfmul(wb, yb_, vl);
@@ -172,7 +185,7 @@ RV_KERNEL int main(void) {
 #if NB_LJ
             rv_acc_v w = lj_weight(r2, vid, j - i0, vl);
 #else
-            rv_acc_v w = soft_weight(r2, onehalf, vl);
+            rv_acc_v w = soft_weight(r2, onehalf, vid, j - i0, vl);
 #endif
             fx = __riscv_vfmacc(fx, w, dx, vl);
             fy = __riscv_vfmacc(fy, w, dy, vl);
